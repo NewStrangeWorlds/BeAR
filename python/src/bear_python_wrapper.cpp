@@ -253,6 +253,7 @@ PYBIND11_MODULE(bear, m) {
           const std::vector<std::vector<std::string>>&,
           const std::vector<std::string>&,
           const std::vector<std::vector<std::string>>&>())
+        .def_readwrite("transmission_backend", &bear::TransmissionModelConfig::transmission_backend)
         .def_readwrite("nb_grid_points", &bear::TransmissionModelConfig::nb_grid_points)
         .def_readwrite("atmos_boundaries", &bear::TransmissionModelConfig::atmos_boundaries)
         .def_readwrite("reference_pressure", &bear::TransmissionModelConfig::reference_pressure)

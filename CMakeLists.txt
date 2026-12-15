@@ -202,6 +202,17 @@ set(SRC_CUDA
   src/forward_model/modules/phase_resolved_broadening/convolution_kernels_phase_resolved.cu)
 
 
+option(BEAR_TENSOR_TRANSMISSION "Build experimental Tensor Core transmission kernels (SM80+)" OFF)
+if(BEAR_TENSOR_TRANSMISSION)
+  if(NOT SM OR SM LESS 80)
+    message(FATAL_ERROR "BEAR_TENSOR_TRANSMISSION requires SM >= 80")
+  endif()
+  list(APPEND SRC_CUDA src/CUDA_kernels/tensor_transmission.cu)
+  set_property(SOURCE src/forward_model/transmission/transmission.cpp
+                      src/CUDA_kernels/transmission_spectrum_kernels.cu
+               APPEND PROPERTY COMPILE_DEFINITIONS BEAR_TENSOR_TRANSMISSION)
+endif()
+
 set(SRC_PYTHON_WRAPPER
   python/src/bear_python_wrapper.cpp)
 

@@ -77,10 +77,9 @@ ForwardModelOutput ForwardModel::calcModel(
         spectrum_obs[i],
         observations[i].nbPoints());
 
-    output.neglect_model = calcModelGPU(
-      physical_parameters,
-      spectrum,
-      spectrum_obs);
+    double offset = 0;
+    output.neglect_model = calcModelGPUForOutput(
+      physical_parameters, spectrum, spectrum_obs, offset);
 
     if (return_high_res_spectrum)
     {
@@ -88,6 +87,8 @@ ForwardModelOutput ForwardModel::calcModel(
       moveToHost(spectrum, spectrum_float);
       deleteFromDevice(spectrum);
       output.spectrum.assign(spectrum_float.begin(), spectrum_float.end());
+      if (offset != 0)
+        for (double& value : output.spectrum) value += offset;
     }
     else
       deleteFromDevice(spectrum);
@@ -98,6 +99,8 @@ ForwardModelOutput ForwardModel::calcModel(
       moveToHost(spectrum_obs[i], obs_float);
       deleteFromDevice(spectrum_obs[i]);
       output.spectrum_obs[i].assign(obs_float.begin(), obs_float.end());
+      if (offset != 0)
+        for (double& value : output.spectrum_obs[i]) value += offset;
     }
   }
   else
