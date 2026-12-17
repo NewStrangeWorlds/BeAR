@@ -42,6 +42,7 @@ constexpr double transmission_cutoff = 4.5399929e-5; //exp(-tau)
 //and will then be used to create a model object
 class TransmissionModelConfig : public GenericConfig{
   public:
+    std::string transmission_backend = "stock";
     size_t nb_grid_points = 0;
 
     std::vector<double> atmos_boundaries = {0, 0};
@@ -186,6 +187,21 @@ class TransmissionModel : public ForwardModel{
     virtual void setHighResGrid(SpectralGrid* grid) override;
 
   protected:
+    enum class Backend {stock, fp64, split_tf32};
+    Backend backend = Backend::stock;
+    bool calcModelGPUForOutput(
+      const std::vector<double>& parameters, float* spectrum,
+      std::vector<float*>& bands, double& offset) override;
+    bool calcModelGPUImpl(
+      const std::vector<double>& parameters, float* spectrum,
+      std::vector<float*>& bands, double* offset);
+    void checkTensorDevice();
+    void calcTensorSpectrum(
+      float* spectrum, size_t count, const float* absorption, const float* scattering,
+      const float* cloud_depth, double radius, double star_radius, bool residual);
+    double* tensor_altitudes_dev = nullptr;
+    bool plain_bands = false;
+
     Atmosphere atmosphere;
     OpacityCalculation opacity_calc;
     std::unique_ptr<OpacityCalculation> opacity_calc_highres;
@@ -269,7 +285,8 @@ class TransmissionModel : public ForwardModel{
       const Atmosphere& atmosphere,
       const size_t nb_spectral_points,
       const double radius_planet,
-      const double radius_star);
+      const double radius_star,
+      bool residual = false);
 
     void calcTransmissionSpectrum(
       const double bottom_radius,

@@ -201,7 +201,8 @@ void  TransmissionModel::calcTransitDepthGPU(
   const Atmosphere& atmosphere, 
   const size_t nb_spectral_points, 
   const double radius_planet, 
-  const double radius_star)
+  const double radius_star,
+  bool residual)
 {
   const int threads = 256;
 
@@ -215,6 +216,16 @@ void  TransmissionModel::calcTransitDepthGPU(
     allocateOnDevice(transmission_path_dev, path_size);
     transmission_path_size = path_size;
   }
+
+#ifdef BEAR_TENSOR_TRANSMISSION
+  if (backend != Backend::stock)
+  {
+    calcTensorSpectrum(transit_radius_dev, nb_spectral_points, absorption_coeff_dev,
+                       scattering_coeff_dev, cloud_optical_depth_dev,
+                       radius_planet, radius_star, residual);
+    return;
+  }
+#endif
 
   const int blocks_path = (path_size + threads - 1) / threads;
 

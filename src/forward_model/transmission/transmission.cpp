@@ -3,6 +3,7 @@
 //
 // This file is part of BeAR (https://github.com/newstrangeworlds/BeAR).
 
+#include <algorithm>
 #include <string>
 #include <iostream>
 #include <fstream>
@@ -10,6 +11,7 @@
 #include <vector>
 #include <omp.h>
 #include <iomanip>
+#include <stdexcept>
 
 #include "transmission.h"
 
@@ -66,6 +68,26 @@ TransmissionModel::TransmissionModel (
   
   //select and set up the modules
   initModules(model_config);
+
+  const auto& name = model_config.transmission_backend;
+  if (name == "stock") return;
+  if (name != "fp64" && name != "split_tf32")
+    throw std::invalid_argument("Unknown transmission_backend: " + name);
+
+#ifndef BEAR_TENSOR_TRANSMISSION
+  throw std::invalid_argument("Rebuild with -DBEAR_TENSOR_TRANSMISSION=ON");
+#else
+  if (!config->use_gpu)
+    throw std::invalid_argument("Tensor transmission requires GPU execution");
+
+  // A constant disk depth can be restored on the host only when every
+  // downstream operation preserves that constant.
+  plain_bands = std::all_of(observations.begin(), observations.end(), [](const auto& obs) {
+    return obs.filter_response.empty() && obs.instrument_profile_fwhm.empty();
+  });
+  backend = name == "fp64" ? Backend::fp64 : Backend::split_tf32;
+  checkTensorDevice();
+#endif
 }
 
 
@@ -290,10 +312,28 @@ bool TransmissionModel::calcModelCPU(
 
 //run the forward model with the help of the GPU
 //the atmospheric structure itself is still done on the CPU
+bool TransmissionModel::calcModelGPUForOutput(
+  const std::vector<double>& parameters, float* spectrum,
+  std::vector<float*>& bands, double& offset)
+{
+  return calcModelGPUImpl(parameters, spectrum, bands, &offset);
+}
+
+
 bool TransmissionModel::calcModelGPU(
   const std::vector<double>& parameter,
   float* spectrum,
   std::vector<float*>& spectrum_obs)
+{
+  return calcModelGPUImpl(parameter, spectrum, spectrum_obs, nullptr);
+}
+
+
+bool TransmissionModel::calcModelGPUImpl(
+  const std::vector<double>& parameter,
+  float* spectrum,
+  std::vector<float*>& spectrum_obs,
+  double* offset)
 {
   extractParameters(parameter);
 
@@ -313,6 +353,17 @@ bool TransmissionModel::calcModelGPU(
     float* cloud_optical_depth_dev =
       (cloud_models.size() > 0) ? opacity_calc.cloud_optical_depths_dev : nullptr;
 
+    // Modules can scale the entire spectrum. Filters and convolution also
+    // use the ordinary full-depth observation path. Additive shifts commute
+    // with restoring the disk depth after the device-to-host copy.
+    const bool simple = plain_bands && modules.empty();
+    const bool residual = simple && offset != nullptr;
+    if (residual)
+    {
+      const double ratio = bottom_radius / star_radius;
+      *offset = 1e6 * (ratio * ratio);
+    }
+
     calcTransitDepthGPU(
       spectrum,
       opacity_calc.absorption_coeff_gpu,
@@ -321,7 +372,7 @@ bool TransmissionModel::calcModelGPU(
       atmosphere,
       spectral_grid->nbSpectralPoints(),
       bottom_radius,
-      star_radius);
+      star_radius, residual);
 
     if (modules_lowres_idx.empty() && modules_highres_idx.empty())
     {
@@ -347,7 +398,14 @@ bool TransmissionModel::calcModelGPU(
       }
     }
 
-    convertSpectrumToObservationGPU(spectrum, false, spectrum_obs);
+    if (simple)
+    {
+      for (size_t i = 0; i < observations.size(); ++i)
+        observations[i].spectral_bands.bandIntegrateSpectrumGPU(
+          spectrum, spectrum_obs[i], false, false, true);
+    }
+    else
+      convertSpectrumToObservationGPU(spectrum, false, spectrum_obs);
     applyObservationModifierGPU(spectrum_modifier_parameters, spectrum_obs);
   }
 
@@ -531,6 +589,9 @@ TransmissionModel::~TransmissionModel()
 
   if (model_spectrum_gpu_ != nullptr)
     deleteFromDevice(model_spectrum_gpu_);
+
+  if (tensor_altitudes_dev != nullptr)
+    deleteFromDevice(tensor_altitudes_dev);
 
   if (transmission_path_dev != nullptr)
     deleteFromDevice(transmission_path_dev);

@@ -51,7 +51,8 @@ class SpectralBands{
       float* spectrum,
       float* spectrum_bands,
       const bool is_flux,
-      const bool use_filter_transmission);
+      const bool use_filter_transmission,
+      bool double_accumulation = false);
 
     std::vector<double> convolveSpectrum(const std::vector<double>& spectrum);
     void convolveSpectrumGPU(float* spectrum, float* spectrum_processed_dev);

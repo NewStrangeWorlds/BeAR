@@ -76,6 +76,7 @@ void bandIntegrationDeviceFlux(
 //spectrum_high_res is the pointer to the array on the GPU
 //the integration is done by a simple piece-wise trapezoidal rule
 //note that the units of the high-res spectrum are in W m-2 cm, while the mean band values are in W m-2 mu-1
+template<typename Real>
 __global__ 
 void bandIntegrationDevice(
   const float* __restrict__ spectrum_high_res,
@@ -85,7 +86,7 @@ void bandIntegrationDevice(
   float* __restrict__ spectrum_bands,
   const bool use_filter_transmission)
 {
-  float band_sum = 0;
+  Real band_sum = 0;
   
   //indices to navigate through the high-res spectrum
   const int start_index = band_start[blockIdx.x];
@@ -97,15 +98,15 @@ void bandIntegrationDevice(
     const int index1 = j + start_index + 1;
     const int index2 = j + start_index;
 
-    const float w1 = wavelengths[index1];
-    const float w2 = wavelengths[index2];
+    const Real w1 = wavelengths[index1];
+    const Real w2 = wavelengths[index2];
 
-    const float spectrum1 = spectrum_high_res[index1];
-    const float spectrum2 = spectrum_high_res[index2];
+    const Real spectrum1 = spectrum_high_res[index1];
+    const Real spectrum2 = spectrum_high_res[index2];
 
-    const float delta = (w2 - w1);
+    const Real delta = (w2 - w1);
     
-    const float sum = (spectrum1 + spectrum2) * delta;
+    const Real sum = (spectrum1 + spectrum2) * delta;
     band_sum += sum;
   }
 
@@ -117,8 +118,8 @@ void bandIntegrationDevice(
       spectrum_bands[blockIdx.x] = band_sum * 0.5;
     else
     {
-      const float w1 = wavelengths[start_index];
-      const float w2 = wavelengths[end_index];
+      const Real w1 = wavelengths[start_index];
+      const Real w2 = wavelengths[end_index];
 
       spectrum_bands[blockIdx.x] = band_sum * 0.5 / (w1 - w2);
     }
@@ -134,7 +135,8 @@ void SpectralBands::bandIntegrateSpectrumGPU(
   float* spectrum,
   float* spectrum_bands,
   const bool is_flux,
-  const bool use_filter_transmission)
+  const bool use_filter_transmission,
+  bool double_accumulation)
 {
   int threads = 128;
   int blocks = nb_bands;
@@ -151,7 +153,8 @@ void SpectralBands::bandIntegrateSpectrumGPU(
   }
   else
   {
-    bandIntegrationDevice<<<blocks,threads>>>(
+    auto integrate = double_accumulation ? bandIntegrationDevice<double> : bandIntegrationDevice<float>;
+    integrate<<<blocks,threads>>>(
       spectrum, 
       band_start_dev, 
       band_end_dev,

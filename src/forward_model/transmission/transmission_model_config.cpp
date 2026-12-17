@@ -102,6 +102,10 @@ void TransmissionModelConfig::readConfigFile(const std::string& file_name)
 
   toml::table cfg = parseConfigFile(file_name);
 
+  if (cfg["transmission_backend"])
+    transmission_backend = readParameter(cfg, "transmission_backend",
+      std::vector<std::string>{"stock", "fp64", "split_tf32"});
+
   std::vector<double> pressure_boundaries;
 
   readAtmosphereConfig(cfg, nb_grid_points, pressure_boundaries);

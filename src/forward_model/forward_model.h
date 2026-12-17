@@ -105,6 +105,16 @@ class ForwardModel{
     virtual const float* stellarSpectrumGPU() const { return nullptr; }
 
   protected:
+    // A model may return a common offset separately to preserve small spectral
+    // variations in float buffers. Direct GPU consumers always get full values.
+    virtual bool calcModelGPUForOutput(
+      const std::vector<double>& parameters, float* spectrum,
+      std::vector<float*>& bands, double& offset)
+    {
+      offset = 0;
+      return calcModelGPU(parameters, spectrum, bands);
+    }
+
     GlobalConfig* config;
     SpectralGrid* spectral_grid;
     SpectralGrid* spectral_grid_highres = nullptr;
