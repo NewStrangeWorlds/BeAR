@@ -18,9 +18,20 @@ namespace {
 // tile always contains 32 columns. Zero padding is local to the final MMA.
 constexpr int tile = 128;
 
-__global__ void chordLengths(int levels, const double* z_values, double radius, float* path)
+template<class Reciprocal>
+__global__ void chordLengths(int levels, const double* z_values, double radius, float* path,
+                             Reciprocal* inverse_thickness, double* weights)
 {
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  // Cloud depth is per layer. Reuse its conversion factor across all wavelengths.
+  if (inverse_thickness && idx > 0 && idx < levels)
+    inverse_thickness[idx] = 1.0 / (z_values[idx] - z_values[idx-1]);
+
+  // Combine the two trapezoids that share each tangent ray. At the
+  // bottom only the upper interval contributes. The top ray is transparent.
+  if (idx < levels-1)
+    weights[idx] = (radius + z_values[idx]) * (z_values[idx+1] - z_values[idx ? idx-1 : 0]);
+
   const int t = idx / levels;
   const int i = idx % levels;
   if (i < t || i >= levels-1) return;
@@ -49,11 +60,62 @@ __device__ __forceinline__ void multiply(float* sum, const unsigned* a, const un
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
+__device__ __forceinline__ void splitValue(float x, unsigned& hi, unsigned& lo)
+{
+  hi = rounded(x);
+  lo = rounded(x - __uint_as_float(hi));
+}
+
+// Each warp integrates groups of eight tangent rays for 32 wavelengths.
+// A holds 16 wavelengths at a time. B repeats the weights in each column,
+// so lane zero of each four-lane group writes the two results in column 0.
+__device__ __forceinline__ void integrateSplitArea(
+    int length, const double* weights, const float* blocked, float* partial)
+{
+  const int group = threadIdx.x / 4;
+  const int lane = threadIdx.x % 4;
+  #pragma unroll
+  for (int offset = 0; offset < 32; offset += 16)
+  {
+    float sum[2] = {};
+    for (int k = threadIdx.y*8; k < length; k += blockDim.y*8)
+    {
+      unsigned a[4], residual_a[4], b[2], residual_b[2];
+      #pragma unroll
+      for (int i = 0; i < 2; ++i)
+      {
+        const int t = k + lane + 4*i;
+        splitValue(t < length ? static_cast<float>(weights[t]) : 0, b[i], residual_b[i]);
+      }
+      #pragma unroll
+      for (int i = 0; i < 4; ++i)
+      {
+        const int t = k + lane + 4*(i/2);
+        const int column = offset + group + 8*(i%2);
+        splitValue(t < length ? blocked[t*32 + column] : 0, a[i], residual_a[i]);
+      }
+
+      float leading[4] = {}, correction[4] = {};
+      multiply(leading, a, b);
+      multiply(correction, a, residual_b);
+      multiply(correction, residual_a, b);
+      sum[0] += leading[0] + correction[0];
+      sum[1] += leading[2] + correction[2];
+    }
+    if (lane == 0)
+    {
+      const int index = threadIdx.y*32 + offset + group;
+      partial[index] = sum[0];
+      partial[index+8] = sum[1];
+    }
+  }
+}
+
 // One warp owns 8 or 16 tangent rays and four groups of 8 wavelengths.
 // Keep the accumulators alive across all layer tiles intersecting these rays.
-template<bool fp64>
+template<bool fp64, class Reciprocal>
 __device__ __forceinline__ void tensorDepths(
-    int ray_base, int levels, int count, const double* altitude,
+    int ray_base, int levels, int count, const Reciprocal* inverse_thickness,
     const float* path, const float* absorption, const float* scattering,
     const float* cloud_depth, float* layers, float* transmission)
 {
@@ -82,7 +144,12 @@ __device__ __forceinline__ void tensorDepths(
         value = absorption[idx];
         if (scattering) value += scattering[idx];
         if (cloud_depth && level > 0)
-          value += cloud_depth[idx-count] / (altitude[level]-altitude[level-1]);
+        {
+          if constexpr (!fp64)
+            value = fmaf(cloud_depth[idx-count], inverse_thickness[level], value);
+          else
+            value += cloud_depth[idx-count] * inverse_thickness[level];
+        }
       }
       transmission[i*32 + threadIdx.x] = value;
     }
@@ -127,8 +194,7 @@ __device__ __forceinline__ void tensorDepths(
           const int layer = k + lane + (i/2)*4;
           const float x = t < n && base + layer >= t && layer < length
             ? path[t*levels + base + layer] : 0;
-          a[i] = rounded(x);
-          residual_a[i] = rounded(x - __uint_as_float(a[i]));
+          splitValue(x, a[i], residual_a[i]);
         }
         #pragma unroll
         for (int j = 0; j < 4; ++j)
@@ -139,8 +205,7 @@ __device__ __forceinline__ void tensorDepths(
           {
             const int layer = k + lane + 4*i;
             const float x = layer < length ? layers[layer*32 + 8*j + group] : 0;
-            b[i] = rounded(x);
-            residual_b[i] = rounded(x - __uint_as_float(b[i]));
+            splitValue(x, b[i], residual_b[i]);
           }
           multiply(sums[j], a, b);
           multiply(corrections[j], a, residual_b);
@@ -167,9 +232,10 @@ __device__ __forceinline__ void tensorDepths(
   }
 }
 
-template<bool fp64>
+template<bool fp64, bool clouds>
 __global__ void tensorSpectrum(
-  int count, int levels, const double* altitude, double radius, double star_radius,
+  int count, int levels, const std::conditional_t<fp64, double, float>* inverse_thickness,
+  const double* weights, double radius, double star_radius,
   const float* path, const float* absorption, const float* scattering,
   const float* cloud_depth, float* spectrum, bool residual)
 {
@@ -177,20 +243,29 @@ __global__ void tensorSpectrum(
   __shared__ float layers[tile*32];
   const int w = blockIdx.x * 32 + threadIdx.x;
   double area = 0;
-  double previous = 0;
-  // Integrate from the top down, carrying the previous ray across tiles.
+  // Integrate from the top down using the precomputed area weights.
   for (int base = ((levels-2)/tile)*tile; base >= 0; base -= tile)
   {
-    tensorDepths<fp64>(base, levels, count, altitude, path, absorption, scattering,
-                       cloud_depth, layers, blocked);
+    tensorDepths<fp64>(base, levels, count, inverse_thickness, path, absorption, scattering,
+                       clouds ? cloud_depth : nullptr, layers, blocked);
     __syncthreads();
-    if (threadIdx.y == 0 && w < count)
+    if constexpr (!fp64)
+    {
+      // The extinction tile is free after tensorDepths. Reuse it for one
+      // partial per warp and wavelength, then reduce in double.
+      integrateSplitArea(min(levels-1-base, tile), weights+base, blocked, layers);
+      __syncthreads();
+      if (threadIdx.y == 0 && w < count)
+      {
+        #pragma unroll
+        for (int r = 0; r < tile/16; ++r) area += layers[r*32 + threadIdx.x];
+      }
+    }
+    else if (threadIdx.y == 0 && w < count)
     {
       for (int t = min(levels-1-base, tile)-1; t >= 0; --t)
       {
-        const double current = (radius + altitude[base+t]) * blocked[t*32 + threadIdx.x];
-        area += (previous + current)*(altitude[base+t+1]-altitude[base+t]);
-        previous = current;
+        area += weights[base+t] * blocked[t*32 + threadIdx.x];
       }
     }
     __syncthreads();
@@ -215,22 +290,35 @@ void TransmissionModel::calcTensorSpectrum(
   float* spectrum, size_t count, const float* absorption, const float* scattering,
   const float* cloud_depth, double radius, double star_radius, bool residual)
 {
-  // The ordinary GPU altitude buffer stores floats. Keep the input doubles
-  // for chord construction, cloud layer thicknesses and area integration.
+  // Reserve three aligned per-level regions in the existing allocation.
+  // The middle region holds float reciprocals for split TF32, doubles for FP64.
+  if (!tensor_altitudes_dev) allocateOnDevice(tensor_altitudes_dev, 3*nb_grid_points);
   moveToDevice(tensor_altitudes_dev, atmosphere.altitude);
-  chordLengths<<<(transmission_path_size+255)/256, 256>>>(
-    nb_grid_points, tensor_altitudes_dev, radius, transmission_path_dev);
-  CUDA_CHECK_AFTER_KERNEL();
+  double* weights = tensor_altitudes_dev + 2*nb_grid_points;
 
-  const int blocks = (count+31)/32;
-  if (backend == Backend::fp64)
-    tensorSpectrum<true><<<blocks, dim3(32, tile/8)>>>(
-      count, nb_grid_points, tensor_altitudes_dev, radius, star_radius,
-      transmission_path_dev, absorption, scattering, cloud_depth, spectrum, residual);
-  else
-    tensorSpectrum<false><<<blocks, dim3(32, tile/16)>>>(
-      count, nb_grid_points, tensor_altitudes_dev, radius, star_radius,
-      transmission_path_dev, absorption, scattering, cloud_depth, spectrum, residual);
+  auto dispatch = [&](auto mode) {
+    constexpr bool fp64 = decltype(mode)::value;
+    using Reciprocal = std::conditional_t<fp64, double, float>;
+    auto* inverse_thickness = cloud_depth
+      ? reinterpret_cast<Reciprocal*>(tensor_altitudes_dev + nb_grid_points) : nullptr;
+    chordLengths<<<(transmission_path_size+255)/256, 256>>>(
+      nb_grid_points, tensor_altitudes_dev, radius, transmission_path_dev,
+      inverse_thickness, weights);
+    CUDA_CHECK_AFTER_KERNEL();
+
+    const int blocks = (count+31)/32;
+    auto launch = [&](auto cloudy) {
+      constexpr bool clouds = decltype(cloudy)::value;
+      tensorSpectrum<fp64, clouds><<<blocks, dim3(32, tile/(fp64 ? 8 : 16))>>>(
+        count, nb_grid_points, inverse_thickness, weights, radius, star_radius,
+        transmission_path_dev, absorption, scattering, cloud_depth, spectrum, residual);
+    };
+    if (cloud_depth) launch(std::true_type{});
+    else launch(std::false_type{});
+  };
+
+  if (backend == Backend::fp64) dispatch(std::true_type{});
+  else dispatch(std::false_type{});
   CUDA_CHECK_AFTER_KERNEL();
 }
 
